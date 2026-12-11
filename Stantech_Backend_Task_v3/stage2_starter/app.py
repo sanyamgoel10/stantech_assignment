@@ -19,7 +19,8 @@ from typing import Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Integer, String,
-                        Text, create_engine, func, or_)
+                        Text, UniqueConstraint, case, create_engine, func, or_, update)
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
 from zoneinfo import ZoneInfo
 
@@ -84,6 +85,8 @@ class FollowUp(Base):
 
 class OutboundMessage(Base):
     __tablename__ = "outbound_messages"
+    # NULL keys are allowed many times (SQLite/Postgres treat NULLs as distinct); a given key is unique per tenant.
+    __table_args__ = (UniqueConstraint("tenant_id", "idempotency_key", name="uq_msg_tenant_idem"),)
     id = Column(Integer, primary_key=True)
     tenant_id = Column(Integer, ForeignKey("tenants.id"), nullable=False)
     lead_id = Column(Integer, ForeignKey("leads.id"), nullable=False)
@@ -230,13 +233,21 @@ def claim_lead(lead_id: int, user: User = Depends(current_user), tenant: int = D
     lead = db.query(Lead).filter(Lead.id == lead_id, Lead.tenant_id == tenant).first()
     if not lead:
         raise HTTPException(404, "lead not found")
-    if lead.owner_id is not None:
-        raise HTTPException(409, f"lead already owned by user {lead.owner_id}")
-    lead.owner_id = user.id
-    if lead.stage == "new":
-        lead.stage = "contacted"
+    # FIX (reps/workers working the same lead): this used to read owner_id, check it was None, then
+    # write it. Two parallel claims both passed the check and the last write won, so both callers
+    # got a 200 and believed they owned the lead. The claim is now a single atomic conditional
+    # UPDATE; only one caller can match `owner_id IS NULL`, the rest get 409.
+    claimed = db.execute(
+        update(Lead)
+        .where(Lead.id == lead_id, Lead.tenant_id == tenant, Lead.owner_id.is_(None))
+        .values(owner_id=user.id, stage=case((Lead.stage == "new", "contacted"), else_=Lead.stage))
+    ).rowcount
     db.commit()
     db.refresh(lead)
+    if claimed == 0 and lead.owner_id != user.id:
+        raise HTTPException(409, f"lead already owned by user {lead.owner_id}")
+    # (if owner_id == user.id the claim already succeeded, e.g. the agent retried after a timeout:
+    # return the lead rather than a misleading 409)
     return lead_out(lead)
 
 
@@ -311,11 +322,32 @@ def send_message(payload: MessageIn, idempotency_key: Optional[str] = Header(Non
     lead = db.query(Lead).filter(Lead.id == payload.lead_id, Lead.tenant_id == tenant).first()
     if not lead:
         raise HTTPException(404, "lead not found")
-    msg = OutboundMessage(tenant_id=tenant, lead_id=lead.id, channel=payload.channel,
-                          body=payload.body, idempotency_key=idempotency_key)
-    db.add(msg)
-    db.commit()
-    db.refresh(msg)
+    # FIX (duplicate WhatsApp message): the Idempotency-Key was stored but never checked, so when
+    # the agent retried a timed-out call a second message was queued. A retry with a known key now
+    # returns the original message. The unique constraint on (tenant_id, idempotency_key) closes
+    # the race where two retries arrive at once: the loser hits IntegrityError and returns the winner.
+    def existing_for_key() -> Optional[OutboundMessage]:
+        m = (db.query(OutboundMessage)
+             .filter(OutboundMessage.tenant_id == tenant, OutboundMessage.idempotency_key == idempotency_key)
+             .first())
+        if m and (m.lead_id != lead.id or m.body != payload.body or m.channel != payload.channel):
+            raise HTTPException(409, "Idempotency-Key was already used with a different request")
+        return m
+
+    msg = existing_for_key() if idempotency_key else None
+    if msg is None:
+        msg = OutboundMessage(tenant_id=tenant, lead_id=lead.id, channel=payload.channel,
+                              body=payload.body, idempotency_key=idempotency_key)
+        db.add(msg)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            msg = existing_for_key()
+            if msg is None:
+                raise
+        else:
+            db.refresh(msg)
     return MessageOut(id=msg.id, lead_id=msg.lead_id, channel=msg.channel, status=msg.status)
 
 
