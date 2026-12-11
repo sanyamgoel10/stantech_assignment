@@ -19,13 +19,32 @@ from typing import Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Integer, String,
-                        Text, UniqueConstraint, case, create_engine, func, or_, update)
+                        Text, UniqueConstraint, case, create_engine, event, func, or_, update)
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
+from sqlalchemy.orm import Session, declarative_base, joinedload, relationship, sessionmaker
 from zoneinfo import ZoneInfo
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crm.db")
-engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
+
+
+def make_engine(path: str):
+    # FIX ("database is locked"): several agent workers write in parallel. SQLite's default is a
+    # single writer with no wait, so concurrent writes failed with a 500 and the agent then
+    # retried, adding load. WAL lets readers proceed during a write, and busy_timeout makes a
+    # blocked writer wait (up to 30s) instead of failing immediately.
+    eng = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False, "timeout": 30})
+
+    @event.listens_for(eng, "connect")
+    def _sqlite_pragmas(dbapi_conn, _):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA busy_timeout=30000")
+        cur.close()
+
+    return eng
+
+
+engine = make_engine(DB_PATH)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 Base = declarative_base()
 
@@ -109,7 +128,11 @@ def get_db():
         db.close()
 
 
-def tenant_id(x_tenant_id: int = Header(...)) -> int:
+def tenant_id(x_tenant_id: int = Header(...), db: Session = Depends(get_db)) -> int:
+    # FIX: the header used to be trusted blindly, so X-Tenant-Id: 999 could create leads for a
+    # tenant that doesn't exist (SQLite doesn't enforce the foreign key). Reject unknown tenants.
+    if db.get(Tenant, x_tenant_id) is None:
+        raise HTTPException(401, "unknown tenant")
     return x_tenant_id
 
 
@@ -202,7 +225,8 @@ def list_leads(q: Optional[str] = None, page: int = Query(1, ge=1), page_size: i
                tenant: int = Depends(tenant_id), db: Session = Depends(get_db)):
     """List leads for the tenant, newest first. `q` does a case-insensitive match on name or company."""
     offset = (page - 1) * page_size
-    qry = db.query(Lead).filter(Lead.tenant_id == tenant)
+    # FIX (N+1): lead_out reads lead.owner, which lazy-loaded one query per row; load it in the same query.
+    qry = db.query(Lead).options(joinedload(Lead.owner)).filter(Lead.tenant_id == tenant)
     if q:
         # FIX #4131: the search used to be built by f-string interpolation, so an apostrophe
         # (O'Brien) broke the SQL and, worse, `q` was a SQL injection vector. Now it is a bound
@@ -308,8 +332,12 @@ def schedule_followup(lead_id: int, payload: FollowUpIn, tenant: int = Depends(t
 
 
 @app.get("/followups/due", response_model=list[FollowUpOut])
-def due_followups(within_minutes: int = 60, tenant: int = Depends(tenant_id), db: Session = Depends(get_db)):
-    """Follow-ups due in the next `within_minutes` minutes (the agent polls this every minute)."""
+def due_followups(within_minutes: int = Query(60, ge=0, le=1440), tenant: int = Depends(tenant_id),
+                  db: Session = Depends(get_db)):
+    """Follow-ups due in the next `within_minutes` minutes (the agent polls this every minute).
+
+    Returns only follow-ups that are not done. Callers must mark each one handled with
+    POST /followups/{id}/done, otherwise it is returned again on every poll."""
     t = db.query(Tenant).get(tenant)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     horizon = now + timedelta(minutes=within_minutes)
@@ -317,6 +345,24 @@ def due_followups(within_minutes: int = 60, tenant: int = Depends(tenant_id), db
                                       FollowUp.due_at_utc <= horizon).order_by(FollowUp.due_at_utc).all())
     return [FollowUpOut(id=f.id, lead_id=f.lead_id, due_at_utc=f.due_at_utc,
                         due_local=to_local(f.due_at_utc, t.timezone), note=f.note, done=f.done) for f in rows]
+
+
+@app.post("/followups/{followup_id}/done", response_model=FollowUpOut)
+def complete_followup(followup_id: int, tenant: int = Depends(tenant_id), db: Session = Depends(get_db)):
+    """Mark a follow-up handled so /followups/due stops returning it. Idempotent, so safe to retry.
+
+    FIX: nothing in the API ever set `done`, so the agent (polling every minute) kept getting the
+    same follow-up back and could act on it repeatedly (e.g. re-send the same message)."""
+    t = db.get(Tenant, tenant)
+    fu = db.query(FollowUp).filter(FollowUp.id == followup_id, FollowUp.tenant_id == tenant).first()
+    if not fu:
+        raise HTTPException(404, "follow-up not found")
+    if not fu.done:
+        fu.done = True
+        db.commit()
+        db.refresh(fu)
+    return FollowUpOut(id=fu.id, lead_id=fu.lead_id, due_at_utc=fu.due_at_utc,
+                       due_local=to_local(fu.due_at_utc, t.timezone), note=fu.note, done=fu.done)
 
 
 # --------------------------------------------------------------------------- messages
