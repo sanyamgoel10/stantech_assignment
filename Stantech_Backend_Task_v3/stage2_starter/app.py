@@ -19,7 +19,7 @@ from typing import Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Integer, String,
-                        Text, create_engine, text)
+                        Text, create_engine, func, or_)
 from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
 from zoneinfo import ZoneInfo
 
@@ -199,16 +199,19 @@ def list_leads(q: Optional[str] = None, page: int = Query(1, ge=1), page_size: i
                tenant: int = Depends(tenant_id), db: Session = Depends(get_db)):
     """List leads for the tenant, newest first. `q` does a case-insensitive match on name or company."""
     offset = (page - 1) * page_size
+    qry = db.query(Lead).filter(Lead.tenant_id == tenant)
     if q:
-        # free-text search; we build the SQL by hand because the ORM's ilike was slow on big tenants
-        sql = text(f"SELECT id FROM leads WHERE tenant_id = {tenant} AND "
-                   f"(lower(name) LIKE lower('%{q}%') OR lower(company) LIKE lower('%{q}%')) "
-                   f"ORDER BY id DESC LIMIT {page_size} OFFSET {offset}")
-        ids = [r[0] for r in db.execute(sql)]
-        rows = db.query(Lead).filter(Lead.id.in_(ids)).order_by(Lead.id.desc()).all() if ids else []
-    else:
-        rows = (db.query(Lead).filter(Lead.tenant_id == tenant)
-                .order_by(Lead.id.desc()).offset(offset).limit(page_size + 1).all())
+        # FIX #4131: the search used to be built by f-string interpolation, so an apostrophe
+        # (O'Brien) broke the SQL and, worse, `q` was a SQL injection vector. Now it is a bound
+        # parameter via the ORM. (The old "ORM is slow" rationale doesn't hold: lower(x) LIKE '%..%'
+        # can't use an index either way.) `\`, `%` and `_` are escaped so they match literally.
+        escaped = q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        qry = qry.filter(or_(func.lower(Lead.name).like(pattern, escape="\\"),
+                             func.lower(Lead.company).like(pattern, escape="\\")))
+    # FIX #4140: this used to be .limit(page_size + 1), returning one extra row per page, which
+    # then reappeared as the first row of the next page.
+    rows = qry.order_by(Lead.id.desc()).offset(offset).limit(page_size).all()
     return [lead_out(l) for l in rows]
 
 
@@ -270,7 +273,15 @@ def schedule_followup(lead_id: int, payload: FollowUpIn, tenant: int = Depends(t
     if not lead:
         raise HTTPException(404, "lead not found")
     t = db.query(Tenant).get(tenant)
-    due_utc = payload.due_local.replace(tzinfo=None)   # normalise to naive UTC for storage
+    # FIX #4127: the local wall-clock time used to be stored as-is and treated as UTC, so every
+    # follow-up was off by the tenant's UTC offset (9:00 IST showed as 14:30 IST). Now a naive
+    # time is interpreted in the tenant's timezone, and a time that carries its own offset
+    # (e.g. "+05:30" or "Z") is respected instead of silently discarded. Either way we convert
+    # to UTC and store it naive, as the column expects.
+    local = payload.due_local
+    if local.tzinfo is None:
+        local = local.replace(tzinfo=ZoneInfo(t.timezone))
+    due_utc = local.astimezone(timezone.utc).replace(tzinfo=None)
     fu = FollowUp(tenant_id=tenant, lead_id=lead.id, due_at_utc=due_utc, note=payload.note)
     db.add(fu)
     db.commit()
