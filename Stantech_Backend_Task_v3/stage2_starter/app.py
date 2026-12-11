@@ -254,6 +254,12 @@ def claim_lead(lead_id: int, user: User = Depends(current_user), tenant: int = D
 # --------------------------------------------------------------------------- notes
 @app.get("/leads/{lead_id}/notes", response_model=list[NoteOut])
 def list_notes(lead_id: int, tenant: int = Depends(tenant_id), db: Session = Depends(get_db)):
+    # FIX (cross-tenant leak): this used to filter only by lead_id, so any tenant could read any
+    # other tenant's notes (e.g. GET /leads/50/notes with X-Tenant-Id: 1 returned Zenith's
+    # confidential note). The lead must belong to the caller's tenant; 404 (not 403) so we
+    # don't reveal that the lead exists in another tenant.
+    if not db.query(Lead.id).filter(Lead.id == lead_id, Lead.tenant_id == tenant).first():
+        raise HTTPException(404, "lead not found")
     notes = db.query(Note).filter(Note.lead_id == lead_id).order_by(Note.created_at.desc()).all()
     return [NoteOut(id=n.id, lead_id=n.lead_id, author=n.author.name, body=n.body, created_at=n.created_at)
             for n in notes]
